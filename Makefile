@@ -12,7 +12,7 @@ ASAN_CFLAGS  = -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
 ASAN_LDFLAGS = -fsanitize=address,undefined
 
 # md4c-html is vendored (Ubuntu doesn't package the shared library).
-CORE = md.o membuf.o md4c-html.o entity.o frontmatter.o
+CORE = md.o membuf.o md4c-html.o entity.o frontmatter.o template.o
 OBJS = main.o $(CORE) mongoose.o
 
 # mdbuild shares the render core but links neither mongoose nor OpenSSL.
@@ -27,11 +27,23 @@ mdbuild: $(BUILD_OBJS)
 main.o: main.c
 	$(CC) $(CFLAGS) $(HARD_CFLAGS) $(MGFLAGS) -c main.c
 
+# Test-only binary: permits the loopback Python fixture to exercise the
+# successful remote-fetch path. Never use this target for deployment.
+TEST_DEFS = -DMDSERVE_TESTING -DMAX_REMOTE_BODY=1024
+mdserve-test: main_test.o $(CORE) mongoose.o
+	$(CC) $(HARD_LDFLAGS) -o $@ main_test.o $(CORE) mongoose.o $(LDLIBS)
+
+main_test.o: main.c
+	$(CC) $(CFLAGS) $(HARD_CFLAGS) $(MGFLAGS) $(TEST_DEFS) -c main.c -o $@
+
 mdbuild.o: mdbuild.c
 	$(CC) $(CFLAGS) $(HARD_CFLAGS) -c mdbuild.c
 
 frontmatter.o: src/frontmatter.c
 	$(CC) $(CFLAGS) $(HARD_CFLAGS) -c src/frontmatter.c -o $@
+
+template.o: src/template.c
+	$(CC) $(CFLAGS) $(HARD_CFLAGS) -c src/template.c -o $@
 
 md.o: src/md.c
 	$(CC) $(CFLAGS) $(HARD_CFLAGS) -c src/md.c
@@ -59,16 +71,17 @@ hardened: clean
 	$(CC) $(CFLAGS) $(ASAN_CFLAGS) $(HARD_CFLAGS) -c src/md4c-html.c -o md4c-html.o
 	$(CC) $(CFLAGS) $(ASAN_CFLAGS) $(HARD_CFLAGS) -c src/entity.c -o entity.o
 	$(CC) $(CFLAGS) $(ASAN_CFLAGS) $(HARD_CFLAGS) -c src/frontmatter.c -o frontmatter.o
+	$(CC) $(CFLAGS) $(ASAN_CFLAGS) $(HARD_CFLAGS) -c src/template.c -o template.o
 	$(CC) $(CFLAGS) $(ASAN_CFLAGS) $(HARD_CFLAGS) -c mdbuild.c -o mdbuild.o
 	$(CC) -O1 -g -D_GNU_SOURCE $(ASAN_CFLAGS) $(HARD_CFLAGS) -I. $(MGFLAGS) -c mongoose.c -o mongoose.o
 	$(CC) $(ASAN_LDFLAGS) $(HARD_LDFLAGS) -o mdserve main.o $(CORE) mongoose.o $(LDLIBS)
 	$(CC) $(ASAN_LDFLAGS) $(HARD_LDFLAGS) -o mdbuild mdbuild.o $(CORE) -lmd4c
 
-test: mdserve
+test: mdserve mdbuild mdserve-test
 	./test.sh
 
 clean:
-	rm -f mdserve mdbuild *.o
+	rm -f mdserve mdserve-test mdbuild *.o
 
 all: mdserve mdbuild
 

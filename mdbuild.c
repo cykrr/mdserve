@@ -27,6 +27,7 @@
 #include "frontmatter.h"
 #include "md.h"
 #include "membuf.h"
+#include "template.h"
 
 #define PATH_MAX_LEN 4096
 #define NAME_MAX_LEN 256
@@ -299,8 +300,50 @@ static void cat_into(FILE *dst, const char *template_name)
   fclose(in);
 }
 
-/* Escribe head + body + tail en out_path, creando los directorios que falten. */
-static int write_page(const char *out_path, const char *body)
+/* Último segmento de un urldir ("/notes/git/" → "git"). La raíz no tiene
+ * segmento: se devuelve el urldir tal cual. El resultado apunta a un buffer
+ * estático, válido hasta la próxima llamada. */
+static const char *dirname_of(const char *urldir)
+{
+  static char buf[NAME_MAX_LEN];
+  const char *last;
+  size_t len;
+
+  snprintf(buf, sizeof(buf), "%s", urldir);
+  len = strlen(buf);
+  while (len > 1 && buf[len - 1] == '/')
+    buf[--len] = '\0';
+
+  last = strrchr(buf, '/');
+  if (!last || !last[1])
+    return urldir;                      /* la raíz: "/" */
+
+  return last + 1;
+}
+
+/* Como cat_into(), pero sustituyendo "{{title}}". Sólo aplica a head.html: el
+ * tail y el 404 no llevan marcadores. */
+static void cat_head(FILE *dst, const char *title)
+{
+  FILE *in = fopen(g_head, "r");
+  char *html;
+
+  if (!in) {
+    fprintf(stderr, "warning: no se pudo abrir %s\n", g_head);
+    return;
+  }
+
+  html = tmpl_render(in, title);
+  fclose(in);
+  if (!html) return;
+
+  fputs(html, dst);
+  free(html);
+}
+
+/* Escribe head + body + tail en out_path, creando los directorios que falten.
+ * title es texto plano; tmpl_render() lo escapa. */
+static int write_page(const char *out_path, const char *title, const char *body)
 {
   char dir[PATH_MAX_LEN];
   char *slash;
@@ -320,7 +363,7 @@ static int write_page(const char *out_path, const char *body)
     return -1;
   }
 
-  cat_into(f, g_head);
+  cat_head(f, title);
   fputs(body, f);
   cat_into(f, g_tail);
   fclose(f);
@@ -416,7 +459,8 @@ static void write_listing(const char *out_dir, const char *urldir,
   membuf_append(&body, "", 1);  /* NUL para tratar body.data como string */
 
   snprintf(out_path, sizeof(out_path), "%s/index.html", out_dir);
-  write_page(out_path, body.data);
+  /* El <title> repite el <h1> del listado: ambos son la ruta del directorio. */
+  write_page(out_path, urldir, body.data);
 
   membuf_fini(&body);
 }
@@ -538,14 +582,24 @@ static int build_dir(const char *src_dir, const char *out_dir,
         {
           struct membuffer fixed = rewrite_links(html, urldir);
           struct membuffer page = {0};
+          /* Título: frontmatter, si no el primer <h1>, si no el nombre del
+           * archivo. El <h1> se saca del HTML ya renderizado.
+           *
+           * Un index.md sin título propio cae en el nombre del directorio que
+           * lo contiene: "index" no le dice nada a nadie en una pestaña. Es la
+           * misma regla que path_stem() en main.c. */
+          char *h1 = fm.title[0] ? NULL : md_first_h1(html);
+          const char *last = is_index ? dirname_of(urldir) : stem;
+          const char *title = fm.title[0] ? fm.title : (h1 ? h1 : last);
 
           membuf_init(&page, fixed.size + 128);
           put_date(&page, &fm);
           put(&page, fixed.data);
           membuf_append(&page, "", 1);
-          write_page(out, page.data);
+          write_page(out, title, page.data);
           membuf_fini(&page);
           membuf_fini(&fixed);
+          free(h1);
         }
         free(html);
 
@@ -608,7 +662,7 @@ static void write_404(const char *out_dir)
   snprintf(path, sizeof(path), "%s/404.html", out_dir);
   if ((f = fopen(path, "w")) == NULL) return;
 
-  cat_into(f, g_head);
+  cat_head(f, TMPL_TITLE_DEFAULT);
   cat_into(f, g_404);
   cat_into(f, g_tail);
   fclose(f);

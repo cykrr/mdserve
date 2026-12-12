@@ -3,6 +3,7 @@
 compile_commands.json
 a.out
 mdserve
+mdserve-test
 mdbuild
 /site
 *.o

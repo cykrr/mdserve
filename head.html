@@ -2,7 +2,9 @@
 
 <html lang="en">
   <head>
-    <title>notes</title>
+    <!-- El marcador de abajo lo sustituye tmpl_render() (src/template.c). Si
+         esta plantilla se copia sin pasar por ahí, queda visible tal cual. -->
+    <title>{{title}}</title>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <link rel="stylesheet"
@@ -126,6 +128,10 @@
 
       /* KaTeX en display no debe desbordar en pantallas chicas. */
       .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.25rem 0; }
+
+      /* Mermaid devuelve un SVG que puede ser más ancho que la página. */
+      .mermaid-diagram { overflow-x: auto; margin: 0 0 1.15rem; }
+      .mermaid-diagram svg { max-width: none; height: auto; }
     </style>
 
     <!-- The loading of KaTeX is deferred to speed up page rendering -->
@@ -137,6 +143,42 @@
     					{left: "$$", right: "$$", display: true},
 					  {left: "$", right: "$", display: false}
 ]});'></script>
+    <!-- Mermaid is progressive enhancement: failed/disabled loading leaves the
+         original fenced code block visible. Keep securityLevel strict because
+         diagram source can come from untrusted Markdown. -->
+    <script defer src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"
+        integrity="sha384-WmdflGW9aGfoBdHc4rRyWzYuAjEmDwMdGdiPNacbwfGKxBW/SO6guzuQ76qjnSlr"
+        crossorigin="anonymous"></script>
+    <script defer>
+      (function () {
+        function renderMermaid() {
+          if (!window.mermaid) return;
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            // Preserve the diagram's natural width so wide diagrams scroll
+            // instead of shrinking their labels to fit the page.
+            flowchart: { useMaxWidth: false }
+          });
+          document.querySelectorAll("pre > code.language-mermaid").forEach(function (code) {
+            var pre = code.parentElement;
+            var diagram = document.createElement("div");
+            diagram.className = "mermaid-diagram";
+            diagram.textContent = code.textContent;
+            pre.replaceWith(diagram);
+            mermaid.run({ nodes: [diagram] }).catch(function (error) {
+              console.warn("Could not render Mermaid diagram", error);
+              diagram.replaceWith(pre);
+            });
+          });
+        }
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", renderMermaid);
+        } else {
+          renderMermaid();
+        }
+      }());
+    </script>
   </head>
   <body>
 

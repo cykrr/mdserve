@@ -5,11 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "frontmatter.h"
 #include "md.h"
 #include "membuf.h"
 #include "mongoose.h"
+#include "template.h"
 
 /* mongoose log callback that writes to stderr instead of stdout.
  * stdout output is silently lost during mg_mgr_poll on Linux (likely
@@ -19,6 +21,7 @@ static void log_to_stderr(char c, void *param) {
   putc(c, stderr);
 }
 
+#ifndef MDSERVE_TESTING
 /* Private/reserved IPv4 ranges we refuse to connect to. */
 static int is_private_ipv4(uint32_t ip_host) {
   uint32_t ip = ntohl(ip_host);
@@ -52,6 +55,7 @@ static int is_private_ipv6(const uint8_t ip[16]) {
   }
   return 0;
 }
+#endif
 
 /* Returns 1 if the host portion of a URL looks like a raw IP address. */
 static int is_ip_host(const char *host, size_t len) {
@@ -77,20 +81,131 @@ static int is_ip_host(const char *host, size_t len) {
  * tiene ni auth ni TLS. */
 #define ROOT_DIR   "./md"
 #define LISTEN_URL "http://0.0.0.0:8080"
+#ifndef MAX_REMOTE_BODY
 #define MAX_REMOTE_BODY (16 * 1024 * 1024)  /* 16 MB limit for remote fetches */
+#endif
 
-/* Vuelca un archivo del disco en la respuesta chunked ya iniciada.
- * Se usa para head.html / tail.html / 404.html, que son del instalado y no de
- * las notas: se abren relativo al cwd, no al root que se sirve. */
+/* dirname() a mano: el de <libgen.h> pisa su argumento y tiene dos variantes
+ * incompatibles según qué headers se incluyan. */
+static void path_dirname(const char *path, char *dst, size_t dst_len)
+{
+  const char *slash = strrchr(path, '/');
+
+  if (!slash)             mg_snprintf(dst, dst_len, ".");
+  else if (slash == path) mg_snprintf(dst, dst_len, "/");
+  else mg_snprintf(dst, dst_len, "%.*s", (int) (slash - path), path);
+}
+
+/* Directorio del propio binario, o "" si no se pudo resolver. Lo llena main()
+ * una vez; es el fallback para las plantillas. */
+static char exe_dir[MG_PATH_MAX];
+
+/* Resuelve exe_dir. Linux-only, como el resto de los supuestos del server
+ * (epoll, journald). Si falla, queda "" y sólo se usa el cwd. */
+static void init_exe_dir(void)
+{
+  char exe[MG_PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+
+  if (n <= 0) return;
+  exe[n] = '\0';
+  path_dirname(exe, exe_dir, sizeof(exe_dir));
+}
+
+/* Abre una plantilla (head.html / tail.html / 404.html). Son del instalado y
+ * no de las notas, así que no se buscan bajo el root que se sirve.
+ *
+ * Primero el cwd, para que un checkout local siga pisando las plantillas
+ * instaladas; después el directorio del binario, porque -f se usa desde
+ * cualquier cwd y sin este fallback la página sale sin CSS. */
+static FILE *open_template(const char *filename)
+{
+  char path[MG_PATH_MAX];
+  FILE *in = fopen(filename, "r");
+
+  if (in || !exe_dir[0]) return in;
+
+  mg_snprintf(path, sizeof(path), "%s/%s", exe_dir, filename);
+  return fopen(path, "r");
+}
+
+/* Vuelca una plantilla en la respuesta chunked ya iniciada. */
 static void cat_file(struct mg_connection *c, const char *filename)
 {
   char line[2048];
-  FILE *in = fopen(filename, "r");
+  FILE *in = open_template(filename);
 
   if (!in) return;
 
   while (fgets(line, sizeof(line), in)) mg_http_printf_chunk(c, "%s", line);
   fclose(in);
+}
+
+/* Vuelca head.html sustituyendo "{{title}}".
+ *
+ * title es texto plano (frontmatter, un <h1> o un nombre de archivo);
+ * tmpl_render() lo escapa. NULL cae en el título por defecto. */
+static void cat_head(struct mg_connection *c, const char *title)
+{
+  FILE *in = open_template("head.html");
+  char *html;
+
+  if (!in) return;
+
+  html = tmpl_render(in, title);
+  fclose(in);
+  if (!html) return;
+
+  mg_http_printf_chunk(c, "%s", html);
+  free(html);
+}
+
+/* Título de la página: frontmatter, si no el primer <h1>, si no el fallback
+ * que pase el llamador. Retorna texto plano recién asignado (free()), o NULL
+ * para que cat_head() use el título por defecto. */
+static char *page_title(const struct frontmatter *fm, const char *html,
+                        const char *fallback)
+{
+  char *h1;
+
+  if (fm->title[0])
+    return strdup(fm->title);
+  if ((h1 = md_first_h1(html)) != NULL)
+    return h1;
+  return fallback ? strdup(fallback) : NULL;
+}
+
+/* Nombre de archivo sin directorios ni ".md", para usar de último recurso.
+ * Un "index.md" no dice nada en una pestaña: se usa el directorio que lo
+ * contiene, igual que hace mdbuild. */
+static void path_stem(const char *path, char *dst, size_t dst_len)
+{
+  const char *base = strrchr(path, '/');
+  size_t len;
+
+  base = base ? base + 1 : path;
+  len = strlen(base);
+  if (len > 3 && strcmp(base + len - 3, ".md") == 0)
+    len -= 3;
+
+  if (len == 5 && strncmp(base, "index", 5) == 0) {
+    char dir[MG_PATH_MAX];
+    size_t dlen;
+
+    path_dirname(path, dir, sizeof(dir));
+    /* route() arma el index como "<dir>/index.md" y su <dir> ya viene con la
+     * barra final del URI, así que el dirname queda en "…/sub/". Sin recortar
+     * esa barra el último segmento sale vacío y la pestaña pierde el nombre. */
+    dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/')
+      dir[--dlen] = '\0';
+
+    base = strrchr(dir, '/');
+    mg_snprintf(dst, dst_len, "%s", base ? base + 1 : dir);
+    return;
+  }
+
+  mg_snprintf(dst, dst_len, "%.*s", (int) len, base);
 }
 
 /* Renderiza la fecha del frontmatter como texto y como valor machine-readable.
@@ -129,6 +244,31 @@ static int uri_to_local_path(struct mg_str uri, const char *root,
   return 1;
 }
 
+/* 1 si alguna componente del path empieza con '.'.
+ *
+ * Se decodifica primero por la misma razón que uri_to_local_path(): "%2eenv"
+ * recién se convierte en ".env" después de decodificar, y validar antes lo
+ * dejaría pasar.
+ *
+ * Sólo lo usa el modo -f. El root ahí es el directorio de la nota, o sea
+ * típicamente un repo de trabajo con .env y .git adentro: los archivos que no
+ * son Markdown se sirven sin gate de publicación, y esconderlos del listado no
+ * los hace inalcanzables por URL directa. */
+static int uri_has_dot_segment(struct mg_str uri)
+{
+  char decoded[MG_PATH_MAX];
+  int n = mg_url_decode(uri.buf, uri.len, decoded, sizeof(decoded), 0);
+  int i;
+
+  if (n < 0) return 1;  /* no decodifica: tratarlo como sospechoso */
+
+  for (i = 0; i < n; i++)
+    if (decoded[i] == '.' && (i == 0 || decoded[i - 1] == '/'))
+      return 1;
+
+  return 0;
+}
+
 /* Responde con la página 404 del proyecto.
  *
  * No usamos opts.page404 de mongoose: esa opción sirve el archivo pero deja el
@@ -139,7 +279,7 @@ static void serve_404(struct mg_connection *c)
                "Content-Type: text/html; charset=utf-8\r\n"
                "X-Content-Type-Options: nosniff\r\n"
                "Transfer-Encoding: chunked\r\n\r\n");
-  cat_file(c, "head.html");
+  cat_head(c, TMPL_TITLE_DEFAULT);
   cat_file(c, "404.html");
   cat_file(c, "tail.html");
   mg_http_printf_chunk(c, "");
@@ -157,17 +297,39 @@ static void serve_400(struct mg_connection *c)
                 "<h1>Error 400: Bad Request</h1>\n");
 }
 
+/* Retorna 1 sólo para un Markdown con frontmatter válido y publish: true.
+ * Los adjuntos no pasan por esta política: igual que mdbuild, se sirven para
+ * que los recursos de las notas publicadas no queden rotos. */
+static int markdown_is_published(const char *path)
+{
+  struct frontmatter fm;
+  FILE *file = fopen(path, "r");
+  int published;
+
+  if (!file) return 0;
+  published = fm_scan(file, &fm) && fm.publish;
+  fclose(file);
+  return published;
+}
+
 /* Renderiza a HTML un .md ya resuelto a ruta local, envuelto en head.html y
  * tail.html.
  *
+ * require_publish = 0 saltea el opt-in de frontmatter. Sólo lo usa el modo -f,
+ * donde el archivo lo eligió el operador en la línea de comandos: la política
+ * existe para no exponer notas por descubrimiento, no para vetar lo que se
+ * pidió explícitamente (mismo criterio que /remote/).
+ *
  * Se responde en chunks para no tener que calcular el Content-Length de la
  * concatenación de los tres pedazos por adelantado. */
-static void render_markdown(struct mg_connection *c, const char *path)
+static void render_markdown(struct mg_connection *c, const char *path,
+                            int require_publish, int raw)
 {
   struct stat st;
   struct frontmatter fm;
   FILE *file;
   char *html;
+  int has_fm;
 
   /* lstat() no sigue symlinks: un symlink a /etc/passwd dentro del root
    * sería servido si usáramos stat(). lstat() lo detecta y rechaza. */
@@ -187,10 +349,36 @@ static void render_markdown(struct mg_connection *c, const char *path)
     return;
   }
 
-  /* El server ignora el flag "publish" — navegar local muestra todo — pero
-   * igual tiene que saltarse el bloque: md4c leería "---\ntitle: x\n---" como
-   * thematic break más setext heading, o sea basura arriba de cada nota. */
-  fm_scan(file, &fm);
+  /* fm_scan() corre siempre, aun sin gate: es lo que deja el cursor después
+   * del bloque YAML. Saltearlo filtraría el frontmatter crudo al HTML. */
+  has_fm = fm_scan(file, &fm);
+
+  /* El servidor local comparte la política opt-in de mdbuild: sin un bloque
+   * válido y publish: true la nota no existe para HTTP. */
+  if (require_publish && (!has_fm || !fm.publish)) {
+    fclose(file);
+    serve_404(c);
+    return;
+  }
+
+  if (raw) {
+    char buf[8192];
+    size_t n;
+
+    /* Raw responses contain the source exactly as stored, including
+     * frontmatter. Rewind because fm_scan() left the cursor after it. */
+    rewind(file);
+    mg_printf(c, "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/markdown; charset=utf-8\r\n"
+                 "Content-Disposition: inline\r\n"
+                 "X-Content-Type-Options: nosniff\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n");
+    while ((n = fread(buf, 1, sizeof(buf), file)) > 0)
+      mg_http_write_chunk(c, buf, n);
+    mg_http_printf_chunk(c, "");
+    fclose(file);
+    return;
+  }
 
   html = md_to_html(file);
   fclose(file);
@@ -205,7 +393,15 @@ static void render_markdown(struct mg_connection *c, const char *path)
                "Content-Type: text/html; charset=utf-8\r\n"
                "X-Content-Type-Options: nosniff\r\n"
                "Transfer-Encoding: chunked\r\n\r\n");
-  cat_file(c, "head.html");
+  {
+    char stem[MG_PATH_MAX];
+    char *title;
+
+    path_stem(path, stem, sizeof(stem));
+    title = page_title(&fm, html, stem);
+    cat_head(c, title);
+    free(title);
+  }
   write_date(c, &fm);
   mg_http_printf_chunk(c, "%s", html);
   cat_file(c, "tail.html");
@@ -214,8 +410,15 @@ static void render_markdown(struct mg_connection *c, const char *path)
   free(html);
 }
 
+static int query_raw(struct mg_http_message *hm)
+{
+  char value[6];
+  int n = mg_http_get_var(&hm->query, "raw", value, sizeof(value));
+  return n == 4 && strcmp(value, "true") == 0;
+}
+
 static void serve_markdown(struct mg_connection *c, struct mg_http_message *hm,
-                           const char *root)
+                           const char *root, int require_publish)
 {
   char path[MG_PATH_MAX];
 
@@ -224,7 +427,7 @@ static void serve_markdown(struct mg_connection *c, struct mg_http_message *hm,
     return;
   }
 
-  render_markdown(c, path);
+  render_markdown(c, path, require_publish, query_raw(hm));
 }
 
 /* Context for remote fetch: holds the original server connection so we can
@@ -232,6 +435,7 @@ static void serve_markdown(struct mg_connection *c, struct mg_http_message *hm,
 struct remote_ctx {
   struct mg_connection *server_conn;  /* original server connection */
   char *url;                          /* remote URL being fetched */
+  int raw;                            /* return source instead of rendered HTML */
 };
 
 /* Client event handler for the outbound HTTP fetch.
@@ -245,7 +449,12 @@ static void remote_client_handler(struct mg_connection *nc, int ev, void *ev_dat
   struct frontmatter fm;
 
   if (ev == MG_EV_CONNECT) {
-    /* Connection established — reject private/reserved IPs. */
+    /* Connection established — reject private/reserved IPs.
+     *
+     * MDSERVE_TESTING is used only by the separate mdserve-test binary. It
+     * permits a loopback Python fixture to exercise the fetch/parser path;
+     * the production mdserve binary always retains this check. */
+#ifndef MDSERVE_TESTING
     if ((!nc->rem.is_ip6 && is_private_ipv4(nc->rem.addr.ip4))
         || (nc->rem.is_ip6 && is_private_ipv6(nc->rem.addr.ip))) {
       MG_ERROR(("rejected private IP for %s", ctx->url));
@@ -258,6 +467,7 @@ static void remote_client_handler(struct mg_connection *nc, int ev, void *ev_dat
       nc->is_draining = 1;
       return;
     }
+#endif
     if (nc->is_client && nc->is_udp == 0) {
       if (strncmp(ctx->url, "https://", 8) == 0) {
         /* For HTTPS, init TLS and wait for MG_EV_TLS_HS before sending GET */
@@ -353,6 +563,17 @@ static void remote_client_handler(struct mg_connection *nc, int ev, void *ev_dat
       goto cleanup;
     }
 
+    if (ctx->raw) {
+      mg_printf(ctx->server_conn, "HTTP/1.1 200 OK\r\n"
+                   "Content-Type: text/markdown; charset=utf-8\r\n"
+                   "Content-Disposition: inline\r\n"
+                   "X-Content-Type-Options: nosniff\r\n"
+                   "Transfer-Encoding: chunked\r\n\r\n");
+      mg_http_write_chunk(ctx->server_conn, hm->body.buf, hm->body.len);
+      mg_http_printf_chunk(ctx->server_conn, "");
+      goto cleanup;
+    }
+
     /* Parse fetched markdown to HTML */
     struct membuffer buf = { .data = (char *) hm->body.buf, .asize = hm->body.len, .size = hm->body.len };
     FILE *mem = fmemopen(buf.data, buf.size, "r");
@@ -381,7 +602,12 @@ static void remote_client_handler(struct mg_connection *nc, int ev, void *ev_dat
                  "Content-Type: text/html; charset=utf-8\r\n"
                  "X-Content-Type-Options: nosniff\r\n"
                  "Transfer-Encoding: chunked\r\n\r\n");
-    cat_file(ctx->server_conn, "head.html");
+    {
+      /* Sin frontmatter ni <h1>, el título es la URL de origen. */
+      char *title = page_title(&fm, html, ctx->url);
+      cat_head(ctx->server_conn, title);
+      free(title);
+    }
     mg_http_printf_chunk(ctx->server_conn, "<p>Fuente: <a href=\"%s\">%s</a></p>\n",
                          ctx->url, ctx->url);
     write_date(ctx->server_conn, &fm);
@@ -472,6 +698,7 @@ static void serve_remote(struct mg_connection *c, struct mg_http_message *hm,
   }
   ctx->server_conn = c;
   ctx->url = url;
+  ctx->raw = query_raw(hm);
 
   /* Start async fetch; callback will send the response to server_conn */
   struct mg_connection *nc = mg_http_connect(c->mgr, url, remote_client_handler, ctx);
@@ -498,7 +725,7 @@ static void serve_remote(struct mg_connection *c, struct mg_http_message *hm,
  * Los href son relativos al uri, así que route() garantiza que el uri termine
  * en '/' antes de llegar acá. */
 static void serve_dirlist(struct mg_connection *c, struct mg_str uri,
-                          const char *path)
+                          const char *path, int require_publish)
 {
   struct dirent **names;
   int n = scandir(path, &names, NULL, alphasort);
@@ -513,7 +740,13 @@ static void serve_dirlist(struct mg_connection *c, struct mg_str uri,
                "Content-Type: text/html; charset=utf-8\r\n"
                "X-Content-Type-Options: nosniff\r\n"
                "Transfer-Encoding: chunked\r\n\r\n");
-  cat_file(c, "head.html");
+  {
+    /* El <title> repite el <h1> del listado: ambos son la ruta pedida. mg_str
+     * no está NUL-terminado, así que se copia antes de pasarlo. */
+    char title[MG_PATH_MAX];
+    mg_snprintf(title, sizeof(title), "%.*s", (int) uri.len, uri.buf);
+    cat_head(c, title);
+  }
   mg_http_printf_chunk(c, "<h1>%M</h1>\n<ul class=\"dirlist\">\n",
                        mg_print_html_esc, (int) uri.len, uri.buf);
 
@@ -540,6 +773,18 @@ static void serve_dirlist(struct mg_connection *c, struct mg_str uri,
     }
     if (S_ISDIR(st.st_mode)) slash = "/";
 
+    /* La política de publicación también aplica al listado: no revelar
+     * nombres de notas privadas, aunque los adjuntos sigan siendo servibles
+     * por URL directa. */
+    if (require_publish && S_ISREG(st.st_mode)) {
+      size_t len = strlen(name);
+      if (len > 3 && strcmp(name + len - 3, ".md") == 0 &&
+          !markdown_is_published(full)) {
+        free(names[i]);
+        continue;
+      }
+    }
+
     /* El nombre va URL-encodeado en el href y HTML-escapeado en el texto: un
      * archivo puede llamarse '<img onerror=...>.md' y sería XSS reflejado. */
     mg_url_encode(name, strlen(name), enc, sizeof(enc));
@@ -555,16 +800,23 @@ static void serve_dirlist(struct mg_connection *c, struct mg_str uri,
   mg_http_printf_chunk(c, "");
 }
 
+/* Lo que route() necesita saber del invocante. Viaja en c->fn_data, el puntero
+ * que se le pasa a mg_http_listen(). */
+struct server_ctx {
+  const char *root;    /* directorio servido */
+  const char *file;    /* modo -f: nota fija montada en "/", o NULL */
+  int ignore_publish;  /* --ignore-publish: servir .md sin 'publish: true' */
+};
+
 /* Handler de eventos de mongoose. Sólo nos interesa MG_EV_HTTP_MSG, que llega
- * con la request entera ya parseada (línea, headers y body).
- *
- * El root a servir viaja en c->fn_data, que es el puntero que se le pasó a
- * mg_http_listen(). */
+ * con la request entera ya parseada (línea, headers y body). */
 static void route(struct mg_connection *c, int ev, void *ev_data)
 {
   struct mg_http_message *hm;
-  const char *root = (const char *) c->fn_data;
+  const struct server_ctx *ctx = (const struct server_ctx *) c->fn_data;
+  const char *root = ctx->root;
   struct mg_http_serve_opts opts = { .root_dir = root };
+  int require_publish = !ctx->ignore_publish;
   char path[MG_PATH_MAX];
   struct stat st;
 
@@ -576,10 +828,20 @@ static void route(struct mg_connection *c, int ev, void *ev_data)
 
   /* En los patrones de mg_match(), '#' matchea cualquier secuencia
    * incluyendo '/'; '*' se detiene en la barra. */
-  if (mg_match(hm->uri, mg_str("/remote/#"), NULL)) {
+  if ((ctx->file || ctx->ignore_publish) && uri_has_dot_segment(hm->uri)) {
+    /* Los dos modos "dev" apuntan a un árbol de trabajo, no a un directorio de
+     * notas curado: sin este corte, /.env y /.git/config se sirven como
+     * cualquier otro archivo no-Markdown. */
+    serve_404(c);
+  } else if (ctx->file && hm->uri.len == 1 && hm->uri.buf[0] == '/') {
+    /* Modo -f: "/" es la nota, no el listado del directorio. El resto de las
+     * rutas sigue el camino normal bajo root (= directorio de la nota), para
+     * que sus imágenes y links relativos resuelvan. */
+    render_markdown(c, ctx->file, 0, query_raw(hm));
+  } else if (mg_match(hm->uri, mg_str("/remote/#"), NULL)) {
     serve_remote(c, hm, root);
   } else if (mg_match(hm->uri, mg_str("#.md"), NULL)) {
-    serve_markdown(c, hm, root);
+    serve_markdown(c, hm, root, require_publish);
   } else if (!uri_to_local_path(hm->uri, root, path, sizeof(path))) {
     serve_403(c);
   } else if (lstat(path, &st) != 0) {
@@ -605,10 +867,11 @@ static void route(struct mg_connection *c, int ev, void *ev_data)
 
     mg_snprintf(index, sizeof(index), "%s/index.md", path);
 
-    if (lstat(index, &ist) == 0 && S_ISREG(ist.st_mode)) {
-      render_markdown(c, index);
+    if (lstat(index, &ist) == 0 && S_ISREG(ist.st_mode) &&
+        (!require_publish || markdown_is_published(index))) {
+      render_markdown(c, index, require_publish, query_raw(hm));
     } else {
-      serve_dirlist(c, hm->uri, path);
+      serve_dirlist(c, hm->uri, path, require_publish);
     }
   } else {
     /* Archivos estáticos sueltos: mg_http_serve_dir() vuelve a resolver el
@@ -617,24 +880,118 @@ static void route(struct mg_connection *c, int ev, void *ev_data)
   }
 }
 
+/* Heurística deliberadamente estrecha: sólo reconoce las formas literales de
+ * loopback. Cualquier otra cosa —incluido 0.0.0.0, que es el default— cuenta
+ * como expuesta, que es el lado seguro para decidir si avisar. */
+static int listen_is_loopback(const char *url)
+{
+  struct mg_str h = mg_url_host(url);
+
+  return mg_strcmp(h, mg_str("localhost")) == 0
+      || mg_strcmp(h, mg_str("::1")) == 0
+      || (h.len >= 4 && strncmp(h.buf, "127.", 4) == 0);
+}
+
+static void usage(const char *prog)
+{
+  fprintf(stderr,
+      "uso: %s [listen-url] [root-dir]\n"
+      "     %s [listen-url] -f nota.md\n"
+      "\n"
+      "  -f, --file FILE    sirve una sola nota en \"/\", ignorando el opt-in\n"
+      "                     de 'publish:'. El root pasa a ser su directorio,\n"
+      "                     así los adjuntos relativos siguen resolviendo.\n"
+      "      --ignore-publish  sirve todo .md aunque no tenga 'publish: true'.\n"
+      "                     Sólo para desarrollo local.\n"
+      "\n"
+      "En ambos modos dev se bloquean las rutas con componentes que empiezan\n"
+      "con '.' (.env, .git/), que si no se servirían como archivo estático.\n",
+      prog, prog);
+}
+
 int main(int argc, char *argv[])
 {
   struct mg_mgr mgr;
-  const char *url  = argc > 1 ? argv[1] : LISTEN_URL;
-  const char *root = argc > 2 ? argv[2] : ROOT_DIR;
+  struct server_ctx ctx = { .root = ROOT_DIR, .file = NULL, .ignore_publish = 0 };
+  const char *pos[2] = { NULL, NULL };  /* listen-url, root-dir */
+  char filedir[MG_PATH_MAX];
+  const char *url;
   struct stat st;
+  int npos = 0, i;
+  FILE *tmpl;
 
-  if (argc > 3) {
-    fprintf(stderr, "uso: %s [listen-url] [root-dir]\n", argv[0]);
-    return 2;
+  init_exe_dir();
+
+  for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) {
+      if (++i >= argc) {
+        fprintf(stderr, "%s: %s necesita un argumento\n", argv[0], argv[i - 1]);
+        return 2;
+      }
+      ctx.file = argv[i];
+    } else if (strcmp(argv[i], "--ignore-publish") == 0) {
+      ctx.ignore_publish = 1;
+    } else if (npos < 2) {
+      pos[npos++] = argv[i];
+    } else {
+      usage(argv[0]);
+      return 2;
+    }
+  }
+
+  url = pos[0] ? pos[0] : LISTEN_URL;
+
+  if (ctx.file) {
+    /* -f ya define el root; aceptar además un root-dir posicional dejaría dos
+     * fuentes de verdad para las rutas relativas de la nota. */
+    if (pos[1]) {
+      fprintf(stderr, "%s: -f y root-dir son excluyentes\n", argv[0]);
+      return 2;
+    }
+    /* lstat(), no stat(): un symlink pasado por -f no se sigue, igual que en
+     * el resto del servidor. */
+    if (lstat(ctx.file, &st) != 0 || !S_ISREG(st.st_mode)) {
+      MG_ERROR(("-f no es un archivo regular: %s", ctx.file));
+      return 1;
+    }
+
+    path_dirname(ctx.file, filedir, sizeof(filedir));
+    ctx.root = filedir;
+  } else if (pos[1]) {
+    ctx.root = pos[1];
   }
 
   /* Fallar acá y no en cada request: si el root no existe, todo responde 404
    * y parece un problema de rutas. */
-  if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
-    MG_ERROR(("root-dir no es un directorio: %s", root));
+  if (stat(ctx.root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    MG_ERROR(("root-dir no es un directorio: %s", ctx.root));
     return 1;
   }
+
+  /* -f suele apuntar a una nota dentro de un repo de trabajo, y el root pasa a
+   * ser ese directorio entero. Con el bind default (0.0.0.0) eso queda visible
+   * en toda la LAN, así que el aviso dice exactamente qué se está publicando. */
+  if ((ctx.file || ctx.ignore_publish) && !listen_is_loopback(url)) {
+    char abs[MG_PATH_MAX];
+
+    if (!realpath(ctx.root, abs)) mg_snprintf(abs, sizeof(abs), "%s", ctx.root);
+    fprintf(stderr,
+        "AVISO: %s está sirviendo %s en %s, o sea\n"
+        "       visible fuera de esta máquina. Los archivos que no son\n"
+        "       Markdown se sirven sin gate de publicación; los que empiezan\n"
+        "       con '.' (.env, .git/) están bloqueados.\n"
+        "       Usá http://127.0.0.1:PUERTO para que sea local.\n",
+        ctx.file ? "-f" : "--ignore-publish", abs, url);
+  }
+
+  /* Sin plantillas la respuesta sale igual, pero sin CSS ni <html>. cat_file()
+   * falla en silencio, así que el aviso va acá y no en cada request. */
+  if ((tmpl = open_template("head.html")) == NULL)
+    fprintf(stderr, "aviso: no se encontró head.html (ni en el cwd ni en %s); "
+                    "las páginas van a salir sin estilos\n",
+            exe_dir[0] ? exe_dir : "(exe dir desconocido)");
+  else
+    fclose(tmpl);
 
   mg_mgr_init(&mgr);
   mg_log_set(MG_LL_INFO);
@@ -646,12 +1003,16 @@ int main(int argc, char *argv[])
    * with fd 1). Redirect to stderr which journald captures reliably. */
   mg_log_set_fn(log_to_stderr, NULL);
 
-  if (mg_http_listen(&mgr, url, route, (void *) root) == NULL) {
+  if (mg_http_listen(&mgr, url, route, &ctx) == NULL) {
     MG_ERROR(("no se pudo escuchar en %s", url));
     return 1;
   }
 
-  MG_INFO(("mdserve escuchando en %s, root=%s", url, root));
+  if (ctx.file)
+    MG_INFO(("mdserve escuchando en %s, / = %s (root=%s)",
+             url, ctx.file, ctx.root));
+  else
+    MG_INFO(("mdserve escuchando en %s, root=%s", url, ctx.root));
   for (;;) mg_mgr_poll(&mgr, 1000);
 
   mg_mgr_free(&mgr);

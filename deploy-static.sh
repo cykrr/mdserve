@@ -8,7 +8,7 @@ set -euo pipefail
 
 REMOTE="${REMOTE:-floreria}"
 DOMAIN="${DOMAIN:-notes.krr.cl}"
-SRC="${SRC:-./md}"
+SRC="${SRC:-$HOME/lgits/notes}"
 OUT="${OUT:-./site}"
 DEST="domains/${DOMAIN}/public_html"
 
